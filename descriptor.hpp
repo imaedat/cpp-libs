@@ -29,6 +29,8 @@
 #include <cassert>
 #include <cerrno>
 #include <cstring>
+#include <functional>
+#include <initializer_list>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -868,6 +870,99 @@ class tun_device : public readwriter
   private:
     struct ifreq ifr_ = {};
     descriptor sock_;
+};
+
+template <auto Fn>
+class sgio
+{
+  public:
+    sgio(const sgio&) = delete;
+    sgio& operator=(const sgio&) = delete;
+    sgio(sgio&&) noexcept = default;
+    sgio& operator=(sgio&&) noexcept = default;
+
+    io_result resume()
+    {
+        if (!fd_.get()) {
+            detail::throw_syserr(EBADF, "resume");
+        }
+        auto nbytes = Fn(*fd_.get(), &iov_[iovidx_], iovcnt_ - iovidx_);
+        if (nbytes < 0) {
+            return io_result{errno, nbytes};
+        }
+        if (nbytes == 0) {
+            return io_result{ENOENT, -1};
+        }
+        assert(nbytes <= remaining_);
+        remaining_ -= nbytes;
+        if (remaining_ == 0) {
+            return io_result{0, nbytes};
+        }
+        assert(0 < remaining_ && remaining_ < total_);
+
+        for (; iovidx_ < iovcnt_; ++iovidx_) {
+            if (iov_[iovidx_].iov_len > (size_t)nbytes) {
+                iov_[iovidx_].iov_base = (char*)iov_[iovidx_].iov_base + nbytes;
+                iov_[iovidx_].iov_len -= nbytes;
+                break;
+            }
+
+            nbytes -= iov_[iovidx_].iov_len;
+        }
+
+        return io_result{EINPROGRESS, nbytes};
+    }
+
+  protected:
+    std::reference_wrapper<descriptor> fd_;
+    std::vector<struct iovec> iov_;
+    int iovcnt_;
+    int iovidx_ = 0;
+
+    ssize_t total_ = 0;
+    ssize_t remaining_ = 0;
+
+    struct sgio_buffer
+    {
+        const void* ptr;
+        size_t size;
+    };
+
+    sgio(descriptor& fd, const std::initializer_list<sgio_buffer>& list)
+        : fd_(fd)
+        , iov_(list.size())
+        , iovcnt_(list.size())
+        , iovidx_(0)
+        , total_(0)
+        , remaining_(0)
+    {
+        auto i = 0;
+        for (const auto& [ptr, size] : list) {
+            iov_[i].iov_base = (void*)ptr;
+            iov_[i].iov_len = size;
+            total_ += size;
+            ++i;
+        }
+        remaining_ = total_;
+    }
+};
+
+class gather_write : public sgio<&::writev>
+{
+  public:
+    gather_write(descriptor& fd, const std::initializer_list<sgio_buffer>& list)
+        : sgio(fd, list)
+    {
+    }
+};
+
+class scatter_read : public sgio<&::readv>
+{
+  public:
+    scatter_read(descriptor& fd, const std::initializer_list<sgio_buffer>& list)
+        : sgio(fd, list)
+    {
+    }
 };
 
 /****************************************************************************

@@ -42,40 +42,73 @@ void c2p(F&& gen)
     w = move(ww);
     fork_run(
         [&w] {
-            auto res = w.writev({{(void*)"hello", 5}, {(void*)", world", 7}});
-            if (!res) {
-                if (VERBOSE) {
-                    printf("writev: %s\n", res.message().c_str());
-                }
-                auto res = w.write("hello", 5);
-                assert(!!res);
-            }
+            auto r1 = w.write("hello");
+            assert(!!r1);
+            assert((int)r1 == 5);
+            auto r2 = w.write("world");
+            assert(!!r2);
+            assert((int)r2 == 5);
         },
         [&r] {
-            char buf[32] = {0};
-            auto res = r.read(buf, 32);
-            assert(!!res);
-            assert((int)res == 5 || (int)res == 12);
-            printf("read \"%s\"\n", buf);
+            char buf[2][32] = {0, 0};
+            auto r1 = r.read(buf[0], 32);
+            assert(!!r1);
+            assert((int)r1 == 5);
+            auto r2 = r.read(buf[1], 32);
+            assert(!!r2);
+            assert((int)r2 == 5);
+            printf("read \"%s\", \"%s\"\n", buf[0], buf[1]);
+        });
+}
+
+template <typename F>
+void c2pv(F&& gen)
+{
+    auto [r, w] = gen();
+    auto rr = move(r);  // move ctor
+    auto ww = move(w);
+    r = move(rr);  // move assign
+    w = move(ww);
+    fork_run(
+        [&w] {
+            gather_write gw(w, {{"hello", 5}, {"world", 5}});
+            auto gw2 = move(gw);
+            gw = move(gw2);
+            io_result res;
+            do {
+                res = gw.resume();
+            } while (!res);
+        },
+        [&r] {
+            char buf[2][6] = {0, 0};
+            scatter_read sr(r, {{buf[0], 5}, {buf[1], 5}});
+            auto sr2 = move(sr);
+            sr = move(sr2);
+            io_result res;
+            do {
+                res = sr.resume();
+            } while (!res);
+            assert((int)res == 10);
+            printf("read \"%s\", \"%s\"\n", buf[0], buf[1]);
         });
 }
 
 void ex_pipe()
 {
     printf("pipe: ");
-    c2p([] { return make_pipe(); });
+    c2pv([] { return make_pipe(); });
 }
 
 void ex_sockpair()
 {
     printf("sock: ");
-    c2p([] { return make_socketpair(); });
+    c2pv([] { return make_socketpair(); });
 }
 
 void ex_fifo()
 {
     printf("fifo: ");
-    c2p([] {
+    c2pv([] {
         fifo r("./.fifo-tmp");
         fifo w("./.fifo-tmp", O_WRONLY);
         r.set_nonblock(false);
@@ -95,7 +128,7 @@ void ex_dgramsocket_(int domain, const dgramsocket::address& srvaddr)
     const char* sdom = domain == AF_UNIX ? "un" : "in";
     printf("dg%s: ", sdom);
 
-    c2p([&] {
+    c2pv([&] {
         auto r = dgramsocket::server(srvaddr);
         auto w = dgramsocket(srvaddr);
         w.disconnect();
