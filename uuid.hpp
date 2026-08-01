@@ -52,11 +52,12 @@ class uuid
             b[8] = (b[8] & 0x3fU) | 0x80U;
         }
 
-        static void generate_v7(void* buf) noexcept
+        static void generate_v7(void* buf, std::chrono::system_clock::time_point tp =
+                                               std::chrono::system_clock::now()) noexcept
         {
             using namespace std::chrono;
 
-            auto now = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
+            auto now = duration_cast<nanoseconds>(tp.time_since_epoch());
             uint64_t ts_rand = ((now.count() / NS_PER_MS) << 16) | (7U << 12);
             uint16_t ns = (((now.count() % NS_PER_MS) << 12) + (NS_PER_MS / 2)) / NS_PER_MS;
             ts_rand = ::htobe64(ts_rand | std::min(ns, (uint16_t)0x0fffU));
@@ -118,10 +119,11 @@ class uuid
         return newid;
     }
 
-    static uuid v7() noexcept
+    static uuid v7(
+        std::chrono::system_clock::time_point tp = std::chrono::system_clock::now()) noexcept
     {
         uuid newid;
-        util::generate_v7(newid.bytes_.data());
+        util::generate_v7(newid.bytes_.data(), tp);
         return newid;
     }
 

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <vector>
 
 using namespace std;
 using namespace std::chrono;
@@ -72,22 +73,22 @@ int main()
 
     GETENV(V);
     GETENV(N);
-    uuid (*gen)() = (V == 4) ? uuid::v4 : uuid::v7;
+    auto gen = (V == 4) ? uuid::v4 : [] { return uuid::v7(); };
     auto n = N;
+    vector<uuid> ids;
+    ids.reserve(n);
     auto s = steady_clock::now();
     while (n-- > 0) {
-#if 1
-        auto id = gen();
+        ids.emplace_back(gen());
+    }
+    auto e = duration_cast<microseconds>(steady_clock::now() - s).count();
+    for (const auto& id : ids) {
         cout << id;
-        if (id.version() == 7) {
+        if (V == 7) {
             cout << " (time = " << time2str(id.time_point()) << ")";
         }
         cout << "\n";
-#else
-        [[maybe_unused]] auto _ = gen();
-#endif
     }
-    auto e = duration_cast<microseconds>(steady_clock::now() - s).count();
     cout << "\ntotal " << N << ", elapsed = " << e << " us, avg = " << (1.0 * e / N) << " us"
          << endl;
 }
