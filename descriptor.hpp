@@ -44,7 +44,7 @@ namespace tbd {
 namespace detail {
 [[noreturn]] inline void throw_syserr(int err, std::string_view fn = "")
 {
-    throw std::system_error(err, std::generic_category(), fn.data());
+    throw std::system_error(err, std::system_category(), fn.data());
 }
 
 class fd_wrapper
@@ -119,7 +119,7 @@ class io_result
 
   public:
     explicit io_result(int err = 0, ssize_t n = 0)
-        : ec_(n < 0 ? err : 0, std::generic_category())
+        : ec_(n < 0 ? err : 0, std::system_category())
         , nbytes_(n)
     {
     }
@@ -308,10 +308,9 @@ class writer : virtual public descriptor
         return io_result{nwritten < 0 ? errno : 0, nwritten};
     }
 
-    io_result writev(const std::vector<struct iovec>& iov) const
+    io_result write(std::string_view sv) const
     {
-        auto nwritten = ::writev(*fd_, iov.data(), iov.size());
-        return io_result{nwritten < 0 ? errno : 0, nwritten};
+        return write(sv.data(), sv.size());
     }
 
   protected:
@@ -352,11 +351,11 @@ class readwriter
 /****************************************************************************
  * communication channels
  */
-inline std::pair<reader, writer> make_pipe()
+inline std::pair<reader, writer> make_pipe(int flags = 0)
 {
     int fds[2];
-    if (::pipe(fds) < 0) {
-        detail::throw_syserr(errno, "pipe");
+    if (::pipe2(fds, flags) < 0) {
+        detail::throw_syserr(errno, "pipe2");
     }
     return {reader(fds[0]), writer(fds[1])};
 }
@@ -484,6 +483,8 @@ class mqueue : public readwriter
         return read(buffer, size, nullptr);
     }
 
+    using writer::write;
+
     io_result write(const void* buffer, size_t size, unsigned prio) const
     {
         auto ret = ::mq_send(*fd_, (const char*)buffer, size, prio);
@@ -533,7 +534,7 @@ class dgramsocket : public readwriter
             un->sun_family = AF_UNIX;
             addr.socklen_ = offsetof(struct sockaddr_un, sun_path);
             if (!name.empty()) {
-                ::memcpy(&un->sun_path[1], name.c_str(), name.size() + 1);
+                std::memcpy(&un->sun_path[1], name.c_str(), name.size() + 1);
                 addr.socklen_ += 1 + name.size();
             }
             return addr;
@@ -569,13 +570,13 @@ class dgramsocket : public readwriter
         address(address&& rhs) noexcept
             : socklen_(rhs.socklen_)
         {
-            ::memcpy(data(), rhs.data(), sizeof(sockaddr_));
+            std::memcpy(data(), rhs.data(), sizeof(sockaddr_));
             rhs.clear();
         }
         address& operator=(address&& rhs) noexcept
         {
             if (this != &rhs) {
-                ::memcpy(data(), rhs.data(), sizeof(sockaddr_));
+                std::memcpy(data(), rhs.data(), sizeof(sockaddr_));
                 socklen_ = rhs.socklen_;
                 rhs.clear();
             }
@@ -605,7 +606,7 @@ class dgramsocket : public readwriter
         bool operator==(const address& rhs) const noexcept
         {
             return domain() == rhs.domain() && len() == rhs.len() &&
-                   ::memcmp(data(), rhs.data(), len()) == 0;
+                   std::memcmp(data(), rhs.data(), len()) == 0;
         }
 
         bool operator!=(const address& rhs) const noexcept
@@ -800,12 +801,12 @@ class tun_device : public readwriter
         , sock_(::socket(AF_INET, SOCK_DGRAM, 0))
     {
         ifr_.ifr_flags = IFF_TUN | IFF_NO_PI;
-        ::strncpy(ifr_.ifr_name, name.data(), IFNAMSIZ - 1);
+        std::strncpy(ifr_.ifr_name, name.data(), IFNAMSIZ - 1);
         if (::ioctl(*fd_, TUNSETIFF, &ifr_) < 0) {
             detail::throw_syserr(errno, "ioctl");
         }
 
-        ::memset(&ifr_.ifr_ifru, 0, sizeof(ifr_.ifr_ifru));
+        std::memset(&ifr_.ifr_ifru, 0, sizeof(ifr_.ifr_ifru));
         auto* sockaddr = (struct sockaddr_in*)&ifr_.ifr_addr;
         sockaddr->sin_family = AF_INET;
         ::inet_pton(AF_INET, addr.data(), &sockaddr->sin_addr);
@@ -818,7 +819,7 @@ class tun_device : public readwriter
         sock_.ioctl(SIOCSIFNETMASK, &ifr_);
 
         if (mtu > 0) {
-            // ::memset(&ifr_.ifr_ifru, 0, sizeof(ifr_.ifr_ifru));
+            // std::memset(&ifr_.ifr_ifru, 0, sizeof(ifr_.ifr_ifru));
             ifr_.ifr_mtu = mtu;
             sock_.ioctl(SIOCSIFMTU, &ifr_);
         }
@@ -927,7 +928,7 @@ class epollfd : public descriptor
     void del(int fd, std::error_code& ec) noexcept
     {
         if (::epoll_ctl(*fd_, EPOLL_CTL_DEL, fd, nullptr) < 0) {
-            ec = std::error_code(errno, std::generic_category());
+            ec = std::error_code(errno, std::system_category());
             return;
         }
         --nregistered_;
