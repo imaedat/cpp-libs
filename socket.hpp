@@ -73,7 +73,7 @@ class resolver
 
         auto it = host_addrs_.find(std::string(host));
         if (it != host_addrs_.cend()) {
-            return inet_addr(it->second.c_str());
+            return ::inet_addr(it->second.c_str());
         }
 
         // 本当は名前引きの処理がブロックするので良くない
@@ -280,8 +280,12 @@ class socket_base
     {
         struct sockaddr_in addr;
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = ipaddr.empty() ? INADDR_ANY : inet_addr(ipaddr.data());
-        addr.sin_port = htons(port);
+        if (ipaddr.empty()) {
+            addr.sin_addr.s_addr = INADDR_ANY;
+        } else if (::inet_pton(AF_INET, ipaddr.data(), &addr.sin_addr) < 0) {
+            THROW_SYSERR(errno, "inet_pton");
+        }
+        addr.sin_port = ::htons(port);
         TBD_SYSCALL(::bind, handle(), (const struct sockaddr*)&addr, sizeof(addr));
     }
 
@@ -304,7 +308,7 @@ class socket_base
         if (!::inet_ntop(AF_INET, &addr.sin_addr, addr_s, sizeof(addr_s))) {
             THROW_SYSERR(errno, "inet_ntop");
         }
-        return {addr_s, ntohs(addr.sin_port)};
+        return {addr_s, ::ntohs(addr.sin_port)};
     }
 
   protected:
