@@ -6,6 +6,9 @@
 using namespace std;
 using namespace tbd;
 
+#include <mutex>
+static mutex mtx_;
+
 void basic()
 {
     puts("\n--- basic pattern ---");
@@ -62,7 +65,7 @@ void basic()
     auto env2 = move(env);
     try {
         co3.resume();
-    } catch (const invalid_argument&) {
+    } catch (const logic_error&) {
         cout << "co3's env has been moved\n";
     }
     env = move(env2);
@@ -90,6 +93,48 @@ void basic()
 
     co4.resume();
     co4.resume();
+
+    cout << "# unwind\n";
+    auto co5 = env.spawn([](const auto& ctx) {
+        lock_guard lk(mtx_);
+        ctx.exit();
+    });
+    co5.resume();
+    if (mtx_.try_lock()) {
+        cout << "co5: unlocked after exit\n";
+        mtx_.unlock();
+    }
+
+    {
+        auto co6 = env.spawn([](const auto& yield) {
+            lock_guard lk(mtx_);
+            yield();
+        });
+        co6.resume();
+        assert(!mtx_.try_lock());
+    }
+    if (mtx_.try_lock()) {
+        cout << "co6: unlocked after dtor\n";
+        mtx_.unlock();
+    }
+
+    {
+        auto co7 = env.spawn([](const auto& yield) {
+            lock_guard lk(mtx_);
+            yield();
+        });
+        auto co8 = env.spawn([](const auto&) {
+            if (mtx_.try_lock()) {
+                cout << "co7: unlocked after moved away\n";
+                mtx_.unlock();
+            } else {
+                assert(false);
+            }
+        });
+        co7.resume();     // lock
+        co7 = move(co8);  // unlock on dtor
+        co7.resume();     // can lock
+    }
 }
 
 void generator()
@@ -160,6 +205,8 @@ int main()
     generator();
     copyable();
     noncopyable();
+
+    cout << "\n=== ALL DONE ===\n";
 
     return 0;
 }
