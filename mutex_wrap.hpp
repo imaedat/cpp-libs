@@ -1,11 +1,13 @@
 #ifndef MUTEX_WRAP_HPP_
 #define MUTEX_WRAP_HPP_
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace tbd {
 
@@ -22,13 +24,11 @@ class mutex_wrap
         M mtx_;
 
         template <typename... Args>
-        pin(Args&&... args)
+        explicit pin(Args&&... args)
             : data_(std::forward<Args>(args)...)
         {
         }
     };
-
-    using pin_t = mutex_wrap<T, M>::pin;
 
     /************************************************************************
      * guard
@@ -36,28 +36,19 @@ class mutex_wrap
     template <bool LockShared = false>
     class [[nodiscard]] guard
     {
-        pin_t* pin_ = nullptr;
+        pin* pin_ = nullptr;
+        std::conditional_t<LockShared, std::shared_lock<M>, std::unique_lock<M>> lock_;
 
-        guard(std::unique_ptr<pin_t>& p)
+        explicit guard(std::unique_ptr<pin>& p)
             : pin_(p.get())
+            , lock_(p->mtx_)
         {
         }
 
         void assert_mutex_alive() const
         {
             if (!pin_) {
-                throw std::runtime_error("mutex_wrap: already moved away");
-            }
-        }
-
-        void unlock()
-        {
-            if (pin_) {
-                if constexpr (LockShared) {
-                    pin_->mtx_.unlock_shared();
-                } else {
-                    pin_->mtx_.unlock();
-                }
+                throw std::logic_error("mutex_wrap: already moved away");
             }
         }
 
@@ -66,29 +57,18 @@ class mutex_wrap
         guard& operator=(const guard&) = delete;
         guard(guard&& rhs) noexcept
             : pin_(std::exchange(rhs.pin_, nullptr))
+            , lock_(std::move(rhs.lock_))
         {
         }
-        guard& operator=(guard&& rhs) noexcept
-        {
-            if (this != &rhs) {
-                unlock();
-                pin_ = std::exchange(rhs.pin_, nullptr);
-            }
-            return *this;
-        }
-
-        ~guard()
-        {
-            unlock();
-        };
+        guard& operator=(guard&& rhs) noexcept = delete;
 
         auto get() const
         {
             assert_mutex_alive();
             if constexpr (LockShared) {
-                return const_cast<const T*>(&pin_->data_);
+                return std::addressof(std::as_const(pin_->data_));
             } else {
-                return &pin_->data_;
+                return std::addressof(pin_->data_);
             }
         }
 
@@ -106,7 +86,7 @@ class mutex_wrap
     };
 
     template <bool LockShared = false>
-    static guard<LockShared> make_guard(std::unique_ptr<pin_t>& p)
+    static guard<LockShared> make_guard(std::unique_ptr<pin>& p)
     {
         return guard<LockShared>(p);
     }
@@ -119,7 +99,7 @@ class mutex_wrap
     void assert_mutex_alive() const
     {
         if (!pin_) {
-            throw std::runtime_error("mutex_wrap: already moved away");
+            throw std::logic_error("mutex_wrap: already moved away");
         }
     }
 
@@ -127,7 +107,7 @@ class mutex_wrap
     template <typename... Args,
               std::enable_if_t<(... && !std::is_same_v<std::decay_t<Args>, mutex_wrap<T, M>>),
                                bool> = true>
-    mutex_wrap(Args&&... args)
+    explicit mutex_wrap(Args&&... args)
         : pin_(std::make_unique<pin>(std::forward<Args>(args)...))
     {
     }
@@ -140,29 +120,32 @@ class mutex_wrap
     mutex_wrap(const mutex_wrap&) = delete;
     mutex_wrap& operator=(const mutex_wrap&) = delete;
     mutex_wrap(mutex_wrap&&) noexcept = default;
-    mutex_wrap& operator=(mutex_wrap&&) noexcept = default;
+    mutex_wrap& operator=(mutex_wrap&&) noexcept = delete;
 
     virtual ~mutex_wrap() noexcept = default;
 
     [[nodiscard]] guard<> lock() &
     {
         assert_mutex_alive();
-        pin_->mtx_.lock();
         return guard<>(pin_);
     }
 
     guard<> lock() && = delete;
 
-    template <typename F, std::enable_if_t<std::is_invocable_v<F, T&>, bool> = true,
-              typename R = std::invoke_result_t<std::decay_t<F>, T&>>
-    R lock(F&& fn)
+    template <typename F, std::enable_if_t<std::is_invocable_v<F&&, T&>, bool> = true,
+              typename R = std::invoke_result_t<std::decay_t<F&&>, T&>>
+    R lock(F&& fn) &
     {
+        static_assert(!std::is_reference_v<R>, "mutex_wrap::lock: reference return not allowed");
         assert_mutex_alive();
         std::lock_guard lk(pin_->mtx_);
-        return fn(pin_->data_);
+        return std::invoke(std::forward<F>(fn), pin_->data_);
     }
 
-    M& native_mutex() &
+    template <typename F>
+    void lock(F&&) && = delete;
+
+    [[nodiscard]] M& native_mutex() &
     {
         assert_mutex_alive();
         return pin_->mtx_;
@@ -181,7 +164,7 @@ class rwlock_wrap : public mutex_wrap<T, std::shared_mutex>
     template <
         typename... Args,
         std::enable_if_t<(... && !std::is_same_v<std::decay_t<Args>, rwlock_wrap<T>>), bool> = true>
-    rwlock_wrap(Args&&... args)
+    explicit rwlock_wrap(Args&&... args)
         : mutex_wrap<T, M>(std::forward<Args>(args)...)
     {
     }
@@ -194,20 +177,22 @@ class rwlock_wrap : public mutex_wrap<T, std::shared_mutex>
     [[nodiscard]] shared_guard lock_shared() &
     {
         this->assert_mutex_alive();
-        this->pin_->mtx_.lock_shared();
         return this->template make_guard<true>(this->pin_);
     }
 
     shared_guard lock_shared() && = delete;
 
-    template <typename F, std::enable_if_t<std::is_invocable_v<F, T&>, bool> = true,
-              typename R = std::invoke_result_t<std::decay_t<F>, T&>>
-    R lock_shared(F&& fn)
+    template <typename F, std::enable_if_t<std::is_invocable_v<F&&, const T&>, bool> = true,
+              typename R = std::invoke_result_t<std::decay_t<F&&>, const T&>>
+    R lock_shared(F&& fn) &
     {
         this->assert_mutex_alive();
         std::shared_lock<M> lk(this->pin_->mtx_);
-        fn(this->pin_->data_);
+        return std::invoke(std::forward<F>(fn), std::as_const(this->pin_->data_));
     }
+
+    template <typename F>
+    void lock_shared(F&&) && = delete;
 };
 
 }  // namespace tbd

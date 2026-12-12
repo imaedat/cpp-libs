@@ -43,6 +43,8 @@ void normal_mutex(thread_pool& pool)
     {
         auto g = str.lock();
         printf("%s\n", g->c_str());
+        auto h = move(g);
+        h->clear();  // compile ok
     }
 
     puts("---");
@@ -51,6 +53,8 @@ void normal_mutex(thread_pool& pool)
         condition_variable cv;
         cv.wait_for(lk, milliseconds(500));
     }
+
+    // mutex_wrap<string>{}.lock([](auto& data) { puts(data.c_str()); });  // compile error
 }
 
 #define is_writer(i) (((i) % 4 == 0))
@@ -89,7 +93,14 @@ void readwrite_mutex(thread_pool& pool)
     {
         auto g = str.lock_shared();
         printf("%s\n", (*g).c_str());
+        // g->clear();  // compile error
     }
+    {
+        auto g = str.lock();
+        g->clear();  // compile ok
+    }
+
+    // rwlock_wrap<string>{}.lock_shared([](auto& data) { puts(data.c_str()); });  // compile error
 }
 
 int main()
