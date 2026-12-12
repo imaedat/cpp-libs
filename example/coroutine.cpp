@@ -27,19 +27,19 @@ void basic()
         }
     };
 
-    coro_env env;
-
     cout << "# normal\n";
-    auto co1 = env.spawn([](const auto& yield) {
+    coroutine co1([](const auto& yield) {
         cout << "co1:hello";
         yield();
         cout << "co1:HELLO";
     });
 
-    auto co2 = env.spawn([](const auto& yield) {
+    coroutine co2([](const auto& yield) {
         cout << "co2:world\n";
         yield();
         cout << "co2:WORLD\n";
+        yield();
+        throw 42;
     });
 
     co1.resume();
@@ -50,90 +50,73 @@ void basic()
     cout << " -> ";
     auto co22 = move(co2);
     co22.resume();
+
+    try {
+        co22.resume();
+        assert(false);
+    } catch (...) {
+        cout << "exception thrown in co2\n";
+    }
     assert(!co22);
     assert(!co2);
 
-    cout << "# move, raii, exception\n";
-    auto co3 = env.spawn([](const auto& yield) {
-        cout << "co3 start\n";
-        [[maybe_unused]] S s;
-        throw 42;
-        yield();
-        assert(false);
-    });
-
-    auto env2 = move(env);
-    try {
-        co3.resume();
-    } catch (const logic_error&) {
-        cout << "co3's env has been moved\n";
-    }
-    env = move(env2);
-    try {
-        co3.resume();
-    } catch (int n) {
-        cout << "exception thrown from co3: " << n << "\n";
-    }
-    assert(!co3);
-
     cout << "# nested\n";
-    auto co4 = env.spawn([](const auto& yield) {
-        cout << "co4:hello -> ";
-        coro_env inner;
-        auto cin = inner.spawn([](const auto& ctx) {
+    coroutine co3([](const auto& yield) {
+        cout << "co3:hello -> ";
+        coroutine cin([](const auto& yield) {
             cout << "cin:world\n";
-            ctx.yield();
+            yield.yield();
             cout << "cin:HELLO -> ";
         });
         cin.resume();
         yield();
         cin.resume();
-        cout << "co4:WORLD\n";
+        cout << "co3:WORLD\n";
     });
 
-    co4.resume();
-    co4.resume();
+    co3.resume();
+    co3.resume();
 
     cout << "# unwind\n";
-    auto co5 = env.spawn([](const auto& ctx) {
+    coroutine co4([](const auto& ctx) {
         lock_guard lk(mtx_);
         ctx.exit();
     });
-    co5.resume();
+    co4.resume();
     if (mtx_.try_lock()) {
-        cout << "co5: unlocked after exit\n";
+        cout << "co4: unlocked after exit\n";
         mtx_.unlock();
     }
 
     {
-        auto co6 = env.spawn([](const auto& yield) {
+        coroutine co5([](const auto& yield) {
             lock_guard lk(mtx_);
             yield();
         });
-        co6.resume();
+        co5.resume();
         assert(!mtx_.try_lock());
     }
     if (mtx_.try_lock()) {
-        cout << "co6: unlocked after dtor\n";
+        cout << "co5: unlocked after dtor\n";
         mtx_.unlock();
     }
 
     {
-        auto co7 = env.spawn([](const auto& yield) {
+        coroutine co6([](const auto& yield) {
             lock_guard lk(mtx_);
             yield();
         });
-        auto co8 = env.spawn([](const auto&) {
+        coroutine co7([](const auto&) {
             if (mtx_.try_lock()) {
-                cout << "co7: unlocked after moved away\n";
+                cout << "co6: unlocked after moved away\n";
                 mtx_.unlock();
             } else {
                 assert(false);
             }
         });
-        co7.resume();     // lock
-        co7 = move(co8);  // unlock on dtor
-        co7.resume();     // can lock
+        co6.resume();     // lock
+        co6 = move(co7);  // unlock on dtor
+        co6.resume();     // can lock
     }
 }
 
@@ -141,8 +124,7 @@ void generator()
 {
     puts("\n--- generator pattern ---");
 
-    coroutine_env<int> env;
-    auto gen = env.spawn([](const auto& yield) {
+    coroutine<int> gen([](const auto& yield) {
         int i = 0;
         while (true) {
             yield(i++);
@@ -161,8 +143,7 @@ void copyable()
     puts("\n--- yields copyable object ---");
 
     string s("hello");
-    coroutine_env<string, int> env;
-    auto co1 = env.spawn([s](const auto& yield, auto&& init) {
+    coroutine<string, int> co1([s](const auto& yield, auto&& init) {
         cout << "co1: initial value: " << *init << endl;
 
         auto x = yield(s);
@@ -182,8 +163,7 @@ void noncopyable()
 {
     puts("\n--- yields non-copyable object ---");
 
-    coroutine_env<unique_ptr<int>, unique_ptr<string>> env;
-    auto co1 = env.spawn([](const auto& ctx, auto&& init) {
+    coroutine<unique_ptr<int>, unique_ptr<string>> co1([](const auto& ctx, auto&& init) {
         cout << "co1: initial value: " << **init << endl;
 
         auto up = make_unique<int>(10);

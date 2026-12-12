@@ -4,33 +4,33 @@
 #ifdef COROUTINE_USE_SETJMP
 #undef _FORTIFY_SOURCE
 #define _FORTIFY_SOURCE 0
-#include <csignal>
+#include <pthread.h>
 #include <setjmp.h>
 #else
 #include <ucontext.h>
 #endif
 
-#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <functional>
 #include <memory>
-#ifdef COROUTINE_USE_SETJMP
-#include <mutex>
-#endif
 #include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#ifdef COROUTINE_USE_SETJMP
+#include <csignal>
+#include <mutex>
+#endif
 
 #ifndef COROUTINE_STACK_SIZE
 #define COROUTINE_STACK_SIZE (64 * 1024)
@@ -47,18 +47,23 @@ struct co_null_type
 
 template <typename T>
 inline constexpr bool always_false_v = false;
-
-#ifdef COROUTINE_USE_SETJMP
-inline std::mutex mtx_;
-#endif
 }  // namespace detail
 
 template <typename G = detail::co_null_type, typename A = detail::co_null_type>
-class coroutine_env
+class coroutine
 {
     using co_gen_type = std::optional<G>;
     using co_arg_type = std::optional<A>;
-    inline static constexpr unsigned char MAGIC[] = {0x7f, 'C', 'O', 'E'};
+
+    enum execution_status
+    {
+        ST_CREATED = 0,
+        ST_READY,
+        ST_RUNNING,
+        ST_SUSPEND,
+        ST_FINISHED,
+        ST_UNWINDING,
+    };
 
     struct state;
     class context
@@ -66,18 +71,19 @@ class coroutine_env
       public:
         co_arg_type yield(co_gen_type&& g = {}) const
         {
-            assert_state();
+            [[maybe_unused]] auto expected = assert_state();
             state_->result_ = std::forward<co_gen_type>(g);
 #ifdef COROUTINE_USE_SETJMP
             if (::setjmp(state_->uctx_) == 0) {
-                ::longjmp(*state_->env_->uctx_, 1);
+                ::longjmp(state_->pctx_, 1);
             }
 #else
-            if (::swapcontext(&state_->uctx_, state_->env_->uctx_) < 0) {
+            if (::swapcontext(&state_->uctx_, &state_->pctx_) < 0) {
+                state_->flag_ = expected;
                 throw std::system_error(errno, std::generic_category(), "context: swapcontext");
             }
 #endif
-            if (state_->need_unwind_) {
+            if (state_->flag_ == ST_UNWINDING) {
                 throw detail::coroutine_unwind{};
             }
             return std::move(state_->arg_);
@@ -103,22 +109,23 @@ class coroutine_env
         {
         }
 
-        void assert_state() const
+        int assert_state() const
         {
             if (!state_) {
                 throw std::logic_error("context: invalid state");
             }
-            if (!state_->env_ || std::memcmp(state_->env_, MAGIC, sizeof(MAGIC)) != 0) {
-                throw std::logic_error("context: env expired");
+            auto expected = state_->flag_.load();
+            if (expected != ST_RUNNING) {
+                throw std::logic_error("coroutine: invalid state");
             }
+            if (!state_->flag_.compare_exchange_strong(expected, ST_SUSPEND)) {
+                throw std::system_error(EBUSY, std::generic_category(), "coroutine::yield");
+            }
+            return expected;
         }
 
         friend class state;
     };  // context
-
-    using coro_without_init = std::function<void(const context&)>;
-    using coro_with_init = std::function<void(const context&, co_arg_type&&)>;
-    using coro_fn = std::variant<coro_without_init, coro_with_init>;
 
     class stack
     {
@@ -127,17 +134,17 @@ class coroutine_env
             : pagesz_(::sysconf(_SC_PAGE_SIZE))
             , size_((sz + pagesz_ - 1) & ~(pagesz_ - 1))  // align
         {
-            auto* p = ::mmap(nullptr, pagesz_ + size_, PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) {
+            auto* addr = ::mmap(nullptr, pagesz_ + size_, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (addr == MAP_FAILED) {
                 throw std::system_error(errno, std::generic_category(), "stack: mmap");
             }
-            base_ = (char*)p;
-            if (::mprotect(base_, pagesz_, PROT_NONE) < 0) {  // guard page
+            if (::mprotect(addr, pagesz_, PROT_NONE) < 0) {  // guard page
                 auto err = errno;
                 free_();
                 throw std::system_error(err, std::generic_category(), "stack: mprotect");
             }
+            base_ = (char*)addr;
         }
 
         stack(const stack&) = delete;
@@ -185,31 +192,32 @@ class coroutine_env
                 base_ = nullptr;
             }
         }
-    };
+    };  // stack
+
+    using coro_without_init = std::function<void(const context&)>;
+    using coro_with_init = std::function<void(const context&, co_arg_type&&)>;
+    using coro_fn = std::variant<coro_without_init, coro_with_init>;
 
     struct state
     {
         coro_fn fn_;
+        std::atomic<int> flag_;
         stack stack_;
-        coroutine_env<G, A>* env_ = nullptr;
-        bool need_unwind_ = false;
 #ifdef COROUTINE_USE_SETJMP
         stack_t ss_;
         jmp_buf uctx_;
-        volatile sig_atomic_t finished_ = 1;
+        jmp_buf pctx_;
 #else
         ucontext_t uctx_;
-        int finished_ = 0;
+        ucontext_t pctx_;
 #endif
         co_arg_type arg_;
         co_gen_type result_;
         std::exception_ptr exception_;
 
-        state(coro_fn&& fn, size_t ss, coroutine_env<G, A>* env)
-            : fn_(std::forward<coro_fn>(fn))
-            , stack_(ss)
-            , env_(env)
-            , need_unwind_(false)
+        state(size_t sz)
+            : flag_(ST_CREATED)
+            , stack_(sz)
         {
 #ifdef COROUTINE_USE_SETJMP
             ss_.ss_sp = stack_.data();
@@ -222,10 +230,11 @@ class coroutine_env
 
             uctx_.uc_stack.ss_sp = stack_.data();
             uctx_.uc_stack.ss_size = stack_.size();
-            uctx_.uc_link = env_->uctx_;
+            uctx_.uc_link = &pctx_;
             auto ptr = (uintptr_t)this;
             ::makecontext(&uctx_, (void (*)()) & entry, 2, (unsigned)(ptr >> 32),
                           (unsigned)(ptr & 0xffffffffU));
+            flag_ = ST_READY;
 #endif
         }
 
@@ -236,7 +245,7 @@ class coroutine_env
 
         static void entry(unsigned hi, unsigned lo) noexcept
         {
-            auto* state = (coroutine_env<G, A>::state*)(((uintptr_t)hi << 32) | lo);
+            auto* state = (coroutine<G, A>::state*)(((uintptr_t)hi << 32) | lo);
             try {
                 if (auto fn = std::get_if<coro_without_init>(&state->fn_)) {
                     (*fn)(context(state));
@@ -248,177 +257,13 @@ class coroutine_env
             } catch (...) {
                 state->exception_ = std::current_exception();
             }
-            state->finished_ = 1;
+            state->flag_ = ST_FINISHED;
         }
     };  // state
 
-  public:
-    class coroutine
-    {
-      public:
-        coroutine() = default;
-        coroutine(coroutine&&) noexcept = default;
-        coroutine& operator=(coroutine&& rhs) noexcept
-        {
-            if (this != &rhs) {
-                unwind_();
-                state_ = std::move(rhs.state_);
-            }
-            return *this;
-        }
-        ~coroutine() noexcept
-        {
-            unwind_();
-        }
-
-        explicit operator bool() const noexcept
-        {
-            return state_ && !state_->finished_;
-        }
-
-        co_gen_type resume(co_arg_type&& a = {})
-        {
-            if (!state_) {
-                throw std::logic_error("coroutine: invalid state");
-            }
-            if (!state_->env_ || std::memcmp(state_->env_, MAGIC, sizeof(MAGIC)) != 0) {
-                throw std::logic_error("coroutine: env expired");
-            }
-
-            if (state_->finished_) {
-                assert(!state_->finished_);
-                return std::nullopt;
-            }
-
-            state_->arg_ = std::forward<co_arg_type>(a);
 #ifdef COROUTINE_USE_SETJMP
-            if (::setjmp(*state_->env_->uctx_) == 0) {
-                ::longjmp(state_->uctx_, 1);
-            }
-#else
-            if (::swapcontext(state_->env_->uctx_, &state_->uctx_) < 0) {
-                throw std::system_error(errno, std::generic_category(), "coroutine: swapcontext");
-            }
-#endif
+    inline static std::mutex mtx_;
 
-            if (state_->exception_) {
-                auto ep = std::move(state_->exception_);
-                state_->exception_ = nullptr;
-                std::rethrow_exception(ep);
-            }
-
-            if (state_->result_) {
-                // on yield w/ value
-                auto val = std::move(*state_->result_);
-                state_->result_ = std::nullopt;
-                return val;
-            } else {
-                // on yield w/o value, or on return
-                return std::nullopt;
-            }
-        }
-
-      private:
-        std::unique_ptr<state> state_ = nullptr;
-
-        coroutine(coro_fn&& fn, size_t ss, coroutine_env<G, A>* env)
-            : state_(std::make_unique<state>(std::forward<coro_fn>(fn), ss, env))
-        {
-        }
-
-        void unwind_() noexcept
-        {
-            if (*this) {
-                state_->need_unwind_ = true;
-                try {
-                    resume();
-                } catch (...) {
-                    //
-                }
-            }
-        }
-
-        friend class coroutine_env<G, A>;
-    };  // coroutine
-
-    /************************************************************************
-     * coroutine_env
-     */
-  private:
-    unsigned char magic_[4];
-#ifdef COROUTINE_USE_SETJMP
-    jmp_buf* uctx_ = nullptr;  // move safety
-#else
-    ucontext_t* uctx_ = nullptr;  // move safety
-#endif
-
-  public:
-    coroutine_env()
-#ifdef COROUTINE_USE_SETJMP
-        : uctx_((jmp_buf*)std::malloc(sizeof(*uctx_)))
-#else
-        : uctx_((ucontext_t*)std::malloc(sizeof(ucontext_t)))
-#endif
-    {
-        if (!uctx_) {
-            throw std::system_error(errno, std::generic_category(), "coroutine_env: malloc");
-        }
-        std::memcpy(magic_, MAGIC, sizeof(magic_));
-    }
-
-    coroutine_env(const coroutine_env&) = delete;
-    coroutine_env& operator=(const coroutine_env&) = delete;
-    coroutine_env(coroutine_env&& rhs) noexcept
-        : uctx_(std::exchange(rhs.uctx_, nullptr))
-    {
-        std::memcpy(&magic_, &rhs.magic_, sizeof(magic_));
-        ::explicit_bzero(&rhs.magic_, sizeof(rhs.magic_));
-    }
-    coroutine_env& operator=(coroutine_env&& rhs) noexcept
-    {
-        if (this != &rhs) {
-            if (uctx_) {
-                std::free(uctx_);
-            }
-            std::memcpy(&magic_, &rhs.magic_, sizeof(magic_));
-            ::explicit_bzero(&rhs.magic_, sizeof(rhs.magic_));
-            uctx_ = std::exchange(rhs.uctx_, nullptr);
-        }
-        return *this;
-    }
-
-    ~coroutine_env() noexcept
-    {
-        if (uctx_) {
-            std::free(uctx_);
-            uctx_ = nullptr;
-        }
-        ::explicit_bzero(magic_, sizeof(magic_));
-    }
-
-    template <typename F>
-    coroutine spawn(F&& fn, size_t ss = COROUTINE_STACK_SIZE) &
-    {
-        coroutine co;
-        if constexpr (std::is_invocable_v<F, const context&>) {
-            co = coroutine(coro_without_init(std::forward<F>(fn)), ss, this);
-        } else if constexpr (std::is_invocable_v<F, const context&, co_arg_type&&>) {
-            co = coroutine(coro_with_init(std::forward<F>(fn)), ss, this);
-        } else {
-            static_assert(detail::always_false_v<F>, "invalid coroutine signature");
-        }
-
-#ifdef COROUTINE_USE_SETJMP
-        [[maybe_unused]] trampoline _(co);
-#endif
-        return co;
-    }
-
-    template <typename F>
-    coroutine spawn(F&& fn, size_t ss = COROUTINE_STACK_SIZE) && = delete;
-
-#ifdef COROUTINE_USE_SETJMP
-  private:
     struct trampoline
     {
         std::lock_guard<std::mutex> lk_;
@@ -429,8 +274,8 @@ class coroutine_env
         bool altstack_ = false;
         bool action_ = false;
 
-        explicit trampoline(const coroutine& co)
-            : lk_(detail::mtx_)
+        explicit trampoline(state* state)
+            : lk_(coroutine::mtx_)
         {
             sigset_t set;
             ::sigemptyset(&set);
@@ -440,7 +285,7 @@ class coroutine_env
             }
             sigmask_ = true;
 
-            if (::sigaltstack(&co.state_->ss_, &oss_) < 0) {
+            if (::sigaltstack(&state->ss_, &oss_) < 0) {
                 restore(errno, "sigaltstack");
             }
             altstack_ = true;
@@ -455,13 +300,13 @@ class coroutine_env
             action_ = true;
 
             union sigval sv;
-            sv.sival_ptr = co.state_.get();
+            sv.sival_ptr = state;
             if (auto err = ::pthread_sigqueue(::pthread_self(), SIGURG, sv); err > 0) {
                 restore(err, "pthread_sigqueue");
             }
             sigset_t mask = oldset_;
             ::sigdelset(&mask, SIGURG);
-            while (co.state_->finished_) {
+            while (state->flag_ == ST_CREATED) {
                 ::sigsuspend(&mask);
             }
         }
@@ -471,56 +316,150 @@ class coroutine_env
         }
         void restore(int err = 0, const char* fn = "")
         {
-            if (altstack_) {
-                if (::sigaltstack(&oss_, nullptr) == 0) {
-                    altstack_ = false;
-                } else if (err == 0) {
-                    err = errno;
-                }
-            }
-            if (action_) {
-                if (::sigaction(SIGURG, &oldact_, nullptr) == 0) {
-                    action_ = false;
-                } else if (err == 0) {
-                    err = errno;
-                }
-            }
-            if (sigmask_) {
-                if (auto e = ::pthread_sigmask(SIG_SETMASK, &oldset_, nullptr); e == 0) {
-                    sigmask_ = false;
-                } else if (err == 0) {
-                    err = e;
-                }
-            }
+            restore_(altstack_, err,
+                     [this] { return ::sigaltstack(&oss_, nullptr) == 0 ? 0 : errno; });
+            restore_(action_, err,
+                     [this] { return ::sigaction(SIGURG, &oldact_, nullptr) == 0 ? 0 : errno; });
+            restore_(sigmask_, err,
+                     [this] { return ::pthread_sigmask(SIG_SETMASK, &oldset_, nullptr); });
             if (err > 0 && *fn != '\0') {
                 throw std::system_error(err, std::generic_category(), fn);
             }
         }
-    };
+        template <typename F>
+        void restore_(bool& flag, int& err, F&& fn)
+        {
+            if (flag) {
+                if (auto e = fn(); e == 0) {
+                    flag = false;
+                } else if (err == 0) {
+                    err = e;
+                }
+            }
+        }
+    };  // trampoline
 
     static void save_context(int signum, siginfo_t* si, void*)
     {
         assert(signum == SIGURG);
 
-        auto* state = (coroutine_env<G, A>::state*)si->si_value.sival_ptr;
+        auto* state = (coroutine<G, A>::state*)si->si_value.sival_ptr;
         if (::setjmp(state->uctx_) == 0) {
-            state->finished_ = 0;
+            state->flag_ = ST_READY;
             return;
         }
 
         auto ptr = (uintptr_t)state;
         state::entry((unsigned)(ptr >> 32), (unsigned)(ptr & 0xffffffffU));
-        if (!state->env_ || std::memcmp(state->env_, MAGIC, sizeof(MAGIC)) != 0) {
-            throw std::logic_error("coroutine_env: env expired");
-        }
-
-        ::longjmp(*state->env_->uctx_, 1);
+        ::longjmp(state->pctx_, 1);
     }
 #endif
-};
 
-using coro_env = coroutine_env<detail::co_null_type, detail::co_null_type>;
-using coroutine = coro_env::coroutine;
+  public:
+    template <typename F>
+    coroutine(F&& fn, size_t sz = COROUTINE_STACK_SIZE)
+        : state_(std::make_unique<state>(sz))
+    {
+        if constexpr (std::is_invocable_v<F, const context&>) {
+            state_->fn_ = coro_without_init(std::forward<F>(fn));
+        } else if constexpr (std::is_invocable_v<F, const context&, co_arg_type&&>) {
+            state_->fn_ = coro_with_init(std::forward<F>(fn));
+        } else {
+            static_assert(detail::always_false_v<F>, "invalid coroutine signature");
+        }
+
+#ifdef COROUTINE_USE_SETJMP
+        [[maybe_unused]] trampoline _(state_.get());
+#endif
+    }
+
+    coroutine() = default;
+    coroutine(coroutine&&) noexcept = default;
+    coroutine& operator=(coroutine&& rhs) noexcept
+    {
+        if (this != &rhs) {
+            unwind();
+            state_ = std::move(rhs.state_);
+        }
+        return *this;
+    }
+    ~coroutine() noexcept
+    {
+        unwind();
+    }
+
+    explicit operator bool() const noexcept
+    {
+        return state_ && state_->flag_ != ST_FINISHED;
+    }
+
+    co_gen_type resume(co_arg_type&& a = {})
+    {
+        if (!state_) {
+            throw std::logic_error("coroutine: invalid state");
+        }
+        auto expected = state_->flag_.load();
+        if (expected == ST_FINISHED) {
+            throw std::logic_error("coroutine: already finished");
+            // return std::nullopt;
+        }
+        if (expected == ST_RUNNING) {
+            throw std::logic_error("coroutine: invalid state");
+        }
+        if (expected != ST_UNWINDING &&
+            !state_->flag_.compare_exchange_strong(expected, ST_RUNNING)) {
+            throw std::system_error(EBUSY, std::generic_category(), "coroutine::resume");
+        }
+
+        state_->arg_ = std::forward<co_arg_type>(a);
+#ifdef COROUTINE_USE_SETJMP
+        if (::setjmp(state_->pctx_) == 0) {
+            ::longjmp(state_->uctx_, 1);
+        }
+#else
+        if (::swapcontext(&state_->pctx_, &state_->uctx_) < 0) {
+            state_->flag_ = expected;
+            throw std::system_error(errno, std::generic_category(), "coroutine: swapcontext");
+        }
+#endif
+
+        if (state_->exception_) {
+            auto ep = std::move(state_->exception_);
+            state_->exception_ = nullptr;
+            std::rethrow_exception(ep);
+        }
+
+        if (state_->result_) {
+            // on yield w/ value
+            auto val = std::move(*state_->result_);
+            state_->result_ = std::nullopt;
+            return val;
+        } else {
+            // on yield w/o value, or on return
+            return std::nullopt;
+        }
+    }
+
+  private:
+    std::unique_ptr<state> state_ = nullptr;
+
+    void unwind() noexcept
+    {
+        if (state_) {
+            auto expected = state_->flag_.load();
+            assert(expected != ST_RUNNING);
+            if (expected == ST_SUSPEND) {
+                if (state_->flag_.compare_exchange_strong(expected, ST_UNWINDING)) {
+                    try {
+                        resume();
+                    } catch (...) {
+                        //
+                    }
+                }
+            }
+        }
+    }
+};
 
 }  // namespace tbd
 
