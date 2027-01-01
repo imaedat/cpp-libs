@@ -5,12 +5,16 @@
 #include <stdexcept>
 #include <sys/random.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 namespace tbd {
@@ -95,7 +99,7 @@ class uuid
         {
             static constexpr const char hex[] = "0123456789abcdef";
 
-            auto* bytes = (uint8_t*)buf;
+            auto* bytes = (const uint8_t*)buf;
             std::string s(36, '\0');
             auto* p = s.data();
             for (size_t i = 0; i < UUID_LENGTH; ++i) {
