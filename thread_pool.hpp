@@ -1,18 +1,23 @@
 #ifndef THREAD_POOL_HPP_
 #define THREAD_POOL_HPP_
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <future>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <variant>
 
 #ifndef THREAD_POOL_IDLE_KEEP_ALIVE_SEC
@@ -25,6 +30,7 @@ class thread_pool
 {
     inline static constexpr size_t DEFAULT_THREADS = 8;
     inline static constexpr size_t MAX_THREADS = 16;
+    static_assert(THREAD_POOL_IDLE_KEEP_ALIVE_SEC > 0);
     inline static constexpr auto IDLE_KEEP_ALIVE =
         std::chrono::seconds(THREAD_POOL_IDLE_KEEP_ALIVE_SEC);
 
@@ -39,8 +45,9 @@ class thread_pool
         struct model : concept
         {
             F f;
-            explicit model(F&& f)
-                : f(std::move(f))
+            template <typename G>
+            explicit model(G&& g)
+                : f(std::forward<G>(g))
             {
             }
             void invoke() override
@@ -52,9 +59,9 @@ class thread_pool
         std::unique_ptr<concept> fp_;
 
       public:
-        template <typename F>
+        template <typename F, typename D = std::decay_t<F>>
         explicit task(F&& f)
-            : fp_(std::make_unique<model<F>>(std::move(f)))
+            : fp_(std::make_unique<model<D>>(std::forward<F>(f)))
         {
         }
         task(task&&) noexcept = default;
@@ -89,13 +96,16 @@ class thread_pool
         }
     };
 
+    static unsigned nproc()
+    {
+        static const unsigned nproc_ = std::thread::hardware_concurrency();
+        return nproc_;
+    }
+
   public:
-    explicit thread_pool(size_t n = (std::thread::hardware_concurrency() != 0
-                                         ? std::thread::hardware_concurrency()
-                                         : DEFAULT_THREADS))
-        : max_workers_(std::max(n, (std::thread::hardware_concurrency() != 0
-                                        ? std::thread::hardware_concurrency() * 2
-                                        : MAX_THREADS)))
+    explicit thread_pool(size_t n = (nproc() != 0 ? nproc() : DEFAULT_THREADS),
+                         size_t m = (nproc() != 0 ? nproc() * 2 : MAX_THREADS))
+        : max_workers_(std::max(n, m))
         , initial_workers_(n)
         , running_(true)
         , idle_workers_(n)
@@ -115,7 +125,7 @@ class thread_pool
     }
 
     template <typename F, typename... Args,
-              typename R = std::invoke_result_t<std::decay_t<F>, std::decay_t<Args>...>>
+              typename R = std::invoke_result_t<std::decay_t<F>&, std::decay_t<Args>&&...>>
     std::future<R> submit(F&& fn, Args&&... args)
     {
         std::unique_lock lk(mtx_);
@@ -125,8 +135,8 @@ class thread_pool
         }
 
         std::packaged_task<R()> pkgt(
-            [fn = std::forward<F>(fn),
-             args = std::make_tuple(std::forward<Args>(args)...)]() mutable {
+            [fn = std::decay_t<F>(std::forward<F>(fn)),
+             args = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() mutable {
                 return std::apply(fn, std::move(args));
             });
         auto fut = pkgt.get_future();
@@ -141,7 +151,7 @@ class thread_pool
     size_t queue_size()
     {
         std::lock_guard lk(mtx_);
-        return taskq_.size();
+        return taskq_.size() - pending_shrinks_;
     }
 
     void stop()
@@ -198,6 +208,9 @@ class thread_pool
                 continue;
             }
             if (wr == wait_result::wr_return || (!running_ && taskq_.empty())) {
+#ifdef THREAD_POOL_ENABLE_WAIT_ALL
+                cv_caller_.notify_all();
+#endif
                 return;
             }
 
@@ -232,21 +245,25 @@ class thread_pool
         }
     }
 
-    void grow_worker()
+    void grow_worker() noexcept
     {
 #ifdef THREAD_POOL_ENABLE_DYNAMIC_RESIZE
-        if (idle_workers_ == 0 && taskq_.size() > workers_.size() &&
-            workers_.size() < max_workers_) {
-            workers_.emplace_back([this] { executor(); });
-            ++idle_workers_;
-            // puts("glow");
+        try {
+            if (idle_workers_ == 0 && taskq_.size() > workers_.size() &&
+                workers_.size() < max_workers_) {
+                workers_.emplace_back([this] { executor(); });
+                ++idle_workers_;
+                // puts("glow");
+            }
+        } catch (...) {
+            // no-op
         }
 #endif
     }
 
     void shrink_worker()
     {
-        if (pending_shrinks_ > 0) {
+        if (running_ && pending_shrinks_ > 0) {
             auto befores = workers_.size();
             workers_.remove_if([&](const auto& w) -> bool {
                 return w.terminated.load(std::memory_order_acquire);

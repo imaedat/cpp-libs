@@ -7,6 +7,7 @@
 
 #include "logger.hpp"
 
+using namespace std;
 using namespace tbd;
 
 #define NWORKERS 4
@@ -16,10 +17,13 @@ int main()
 {
     srandom(time(nullptr));
 
+    printf("--- workers = %d, tasks = %d ---\n", NWORKERS, NTASKS);
+
     logger logger("thrpool", "/dev/stdout");
     thread_pool pool(NWORKERS);
 
     for (auto i = 0; i < NTASKS; ++i) {
+        //[[maybe_unused]] volatile auto f = pool.submit([&, i] {
         pool.submit([&, i] {
             auto t = 100 + random() % (3 * 1000 * 1000);
             logger.info("task-%02d: work for %lu ms ...", i, t);
