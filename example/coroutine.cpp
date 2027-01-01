@@ -78,9 +78,9 @@ void basic()
     co3.resume();
 
     cout << "# unwind\n";
-    coroutine co4([](const auto& ctx) {
+    coroutine co4([](const auto& ctl) {
         lock_guard lk(mtx_);
-        ctx.exit();
+        ctl.exit();
     });
     co4.resume();
     if (mtx_.try_lock()) {
@@ -163,14 +163,14 @@ void noncopyable()
 {
     puts("\n--- yields non-copyable object ---");
 
-    coroutine<unique_ptr<int>, unique_ptr<string>> co1([](const auto& ctx, auto&& init) {
+    coroutine<unique_ptr<int>, unique_ptr<string>> co1([](const auto& ctl, auto&& init) {
         cout << "co1: initial value: " << **init << endl;
 
         auto up = make_unique<int>(10);
-        auto x = ctx.yield(move(up));
+        auto x = ctl.yield(move(up));
         cout << "co1: passed by env: " << **x << endl;
 
-        ctx.exit(make_unique<int>(20));
+        ctl.exit(make_unique<int>(20));
     });
 
     auto x = co1.resume(make_unique<string>("hello"));
