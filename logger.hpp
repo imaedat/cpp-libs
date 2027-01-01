@@ -6,22 +6,31 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <iomanip>
 #include <memory>
 #include <mutex>
+#include <ostream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace tbd {
 
 /*
- * "YYYY-mm-dd HH:MM:SS.NNNNNN proc[pid:tid] [level] msg..."
+ * "YYYY-mm-dd HH:MM:SS.NNNNNN name[pid:tid] [level] msg..."
  */
 class logger
 {
@@ -89,10 +98,10 @@ class logger
             : policy_base<T>(m)
         {
         }
-        bool can_append(std::deque<T>& msgq, std::unique_lock<std::mutex>&) override
+        bool can_append(std::deque<T>& q, std::unique_lock<std::mutex>&) override
         {
-            if (msgq.size() >= policy_base<T>::max_msgs_) {
-                msgq.pop_front();
+            if (q.size() >= policy_base<T>::max_msgs_) {
+                q.pop_front();
             }
             return true;
         }
@@ -106,9 +115,9 @@ class logger
             : policy_base<T>(m)
         {
         }
-        bool can_append(std::deque<T>& msgq, std::unique_lock<std::mutex>&) override
+        bool can_append(std::deque<T>& q, std::unique_lock<std::mutex>&) override
         {
-            return msgq.size() < policy_base<T>::max_msgs_;
+            return q.size() < policy_base<T>::max_msgs_;
         }
     };
 
@@ -120,9 +129,9 @@ class logger
             : policy_base<T>(m)
         {
         }
-        bool can_append(std::deque<T>& msgq, std::unique_lock<std::mutex>& lk) override
+        bool can_append(std::deque<T>& q, std::unique_lock<std::mutex>& lk) override
         {
-            cv_.wait(lk, [&] { return msgq.size() < policy_base<T>::max_msgs_; });
+            cv_.wait(lk, [&] { return q.size() < policy_base<T>::max_msgs_; });
             return true;
         }
         void notify() override
@@ -133,25 +142,16 @@ class logger
       private:
         std::condition_variable cv_;
     };
+    /************************************************************************/
 
   public:
-    logger(std::string_view proc, std::string_view filepath, policy policy = policy::no_limit,
-           size_t max_msgs = 8192)
+    template <typename T>
+    logger(std::string_view name, T&& arg, policy policy = policy::no_limit, size_t max_msgs = 8192)
         : pid_(getpid())
-        , proc_(proc)
-        , filepath_(filepath)
+        , sink_(make_sink(name, std::forward<T>(arg)))
         , policy_(make_policy(policy, max_msgs))
+        , writer_(std::thread([this] { writer(); }))
     {
-        const auto& dir = filepath_.parent_path();
-        if (!dir.empty()) {
-            std::filesystem::create_directories(dir);
-        }
-        fp_ = std::fopen(filepath_.c_str(), "a");
-        if (!fp_) {
-            throw std::system_error(errno, std::generic_category(), "logger");
-        }
-
-        writer_ = std::thread([this] { writer(); });
     }
 
     ~logger()
@@ -198,9 +198,24 @@ class logger
         log(level::trace, std::forward<Args>(args)...);
     }
 
-    void flush()
+    void flush(bool wait = false)
     {
-        ctl(req_type::flush);
+        if (!wait) {
+            ctl(req_type::flush);
+            return;
+        }
+
+        request r(req_type::flush_sync);
+        flush_sync sync;
+        r.data = &sync;
+        {
+            std::lock_guard lk(mtx_);
+            msgq_.emplace_back(std::move(r));
+        }
+        cv_.notify_one();
+
+        std::unique_lock lk(sync.mtx);
+        sync.cv.wait(lk, [&] { return sync.done; });
     }
 
     void reopen()
@@ -244,17 +259,25 @@ class logger
     {
         log = 1,
         flush,
+        flush_sync,
         reopen,
         rotate,
         close,
     };
+    struct flush_sync
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+    };
     struct request
     {
         req_type type;
-        struct timespec timestamp;
-        pid_t tid;
-        logger::level level;
+        struct timespec timestamp = {};
+        pid_t tid = 0;
+        logger::level level = level::info;
         std::string message;
+        void* data = nullptr;
 
         request() noexcept = default;
         explicit request(req_type c) noexcept
@@ -264,19 +287,196 @@ class logger
         request(const request&) = delete;
         request(request&&) noexcept = default;
     };
+    class sink;
 
     pid_t pid_;
-    std::string proc_;
     std::atomic<enum level> level_{level::info};
-    std::filesystem::path filepath_;
-    FILE* fp_ = nullptr;
+    std::unique_ptr<sink> sink_;
     std::unique_ptr<policy_base<request>> policy_;
-    std::deque<request> msgq_;
     std::mutex mtx_;
     std::condition_variable cv_;
+    std::deque<request> msgq_;
     std::thread writer_;
 
-    std::unique_ptr<policy_base<request>> make_policy(policy policy, size_t m)
+    /************************************************************************
+     * sink
+     */
+    class sink
+    {
+      protected:
+        static constexpr const char* const level_s[] = {"quiet", "fatal", "error", "warn",
+                                                        "info",  "debug", "trace"};
+        pid_t pid_;
+        std::string name_;
+
+        sink(std::string_view name)
+            : pid_(getpid())
+            , name_(name)
+        {
+        }
+
+      public:
+        virtual ~sink() noexcept = default;
+        virtual void flush() noexcept {}
+        virtual void close() noexcept {}
+        virtual void reopen() {}
+        virtual void rotate() {}
+        virtual void log(const request&) = 0;
+    };
+
+    class stream_sink : public sink
+    {
+        std::unique_ptr<std::ostream> owned_ = nullptr;
+        std::ostream* str_ = nullptr;
+
+      public:
+        // borrow
+        stream_sink(std::string_view name, std::ostream& os)
+            : sink(name)
+            , str_(&os)
+        {
+        }
+
+        // owned
+        template <typename T, std::enable_if_t<std::is_base_of_v<std::ostream, std::decay_t<T>> &&
+                                                   !std::is_lvalue_reference_v<T>,
+                                               int> = 0>
+        stream_sink(std::string_view name, T&& os)
+            : sink(name)
+            , owned_(std::make_unique<std::decay_t<T>>(std::forward<T>(os)))
+            , str_(owned_.get())
+        {
+        }
+
+        void flush() noexcept override
+        {
+            try {
+                str_->flush();
+            } catch (const std::exception& e) {
+                ::fprintf(stderr, "stream_sink: flush failed: %s\n", e.what());
+            }
+        }
+
+        void log(const request& req) override
+        {
+            struct tm tm = {};
+            ::localtime_r(&req.timestamp.tv_sec, &tm);
+            auto orig = str_->fill('0');
+            (*str_) << tm.tm_year + 1900 << "-" << std::setw(2) << tm.tm_mon + 1 << "-"
+                    << std::setw(2) << tm.tm_mday << " " << std::setw(2) << tm.tm_hour << ":"
+                    << std::setw(2) << tm.tm_min << ":" << std::setw(2) << tm.tm_sec << "."
+                    << std::setw(6) << req.timestamp.tv_nsec / 1000 << " " << name_ << "[" << pid_
+                    << ":" << req.tid << "] [" << level_s[(uint8_t)req.level] << "] " << req.message
+                    << "\n";
+            str_->fill(orig);
+        }
+    };
+
+    class file_sink : public sink
+    {
+        std::filesystem::path filepath_;
+        std::unique_ptr<FILE, decltype(&std::fclose)> fp_{nullptr, &std::fclose};
+
+      public:
+        file_sink(std::string_view name, std::filesystem::path filepath)
+            : sink(name)
+            , filepath_(std::move(filepath))
+        {
+            const auto& dir = filepath_.parent_path();
+            if (!dir.empty()) {
+                std::filesystem::create_directories(dir);
+            }
+            fp_.reset(std::fopen(filepath_.c_str(), "a"));
+            if (!fp_) {
+                throw std::system_error(errno, std::generic_category(), "file_sink");
+            }
+        }
+
+        ~file_sink() noexcept
+        {
+            close();
+        }
+
+        void flush() noexcept override
+        {
+            if (fp_) {
+                std::fflush(fp_.get());
+            }
+        }
+
+        void close() noexcept override
+        {
+            if (fp_) {
+                std::fflush(fp_.get());
+                fp_.reset();
+            }
+        }
+
+        void reopen() override
+        {
+            decltype(fp_) newfp(std::fopen(filepath_.c_str(), "a"), &std::fclose);
+            if (!newfp) {
+                ::fprintf(stderr, "file_sink: reopen failed: file path = %s (%s)\n",
+                          filepath_.c_str(), ::strerror(errno));
+                return;
+            }
+
+            flush();
+            fp_ = std::move(newfp);
+        }
+
+        void rotate() override
+        {
+            auto now = ::time(nullptr);
+            struct tm tm = {};
+            ::localtime_r(&now, &tm);
+            char suffix[16] = {0};
+            ::strftime(suffix, 15, "-%Y%m%d", &tm);
+            auto rotate_path = filepath_;
+            rotate_path.concat(suffix);
+
+            std::error_code ec;
+            std::filesystem::rename(filepath_, rotate_path, ec);
+            if (ec) {
+                ::fprintf(stderr,
+                          "file_sink: rotate failed: original path = %s, rotate path = %s (%s)\n",
+                          filepath_.c_str(), rotate_path.c_str(), ec.message().c_str());
+                return;
+            }
+
+            reopen();
+        }
+
+        void log(const request& req) override
+        {
+            if (fp_) {
+                struct tm tm = {};
+                ::localtime_r(&req.timestamp.tv_sec, &tm);
+                ::fprintf(fp_.get(), "%04d-%02d-%02d %02d:%02d:%02d.%06ld %s[%d:%d] [%s] %s\n",
+                          tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
+                          tm.tm_sec, req.timestamp.tv_nsec / 1000, name_.c_str(), pid_, req.tid,
+                          level_s[(uint8_t)req.level], req.message.c_str());
+            }
+        }
+    };
+
+    template <typename T>
+    inline static constexpr bool always_false_v = false;
+
+    template <typename T>
+    static std::unique_ptr<sink> make_sink(std::string_view name, T&& arg)
+    {
+        if constexpr (std::is_base_of_v<std::ostream, std::decay_t<T>>) {
+            return std::make_unique<stream_sink>(name, std::forward<T>(arg));
+        } else if constexpr (std::is_constructible_v<std::filesystem::path, T>) {
+            return std::make_unique<file_sink>(name, std::forward<T>(arg));
+        } else {
+            static_assert(always_false_v<T>, "invalid sink argument");
+        }
+    }
+    /************************************************************************/
+
+    static std::unique_ptr<policy_base<request>> make_policy(policy policy, size_t m)
     {
         switch (policy) {
         case policy::head_drop:
@@ -290,7 +490,7 @@ class logger
         }
     }
 
-    template <typename... Args>
+    template <typename... Args, std::enable_if_t<(sizeof...(Args) > 0), int> = 0>
     void log(level lv, std::string_view fmt, Args&&... args)
     {
         thread_local auto tid = ::syscall(SYS_gettid);
@@ -315,8 +515,8 @@ class logger
         }
     }
 
-    template <typename S, std::enable_if_t<std::is_convertible_v<std::decay_t<S>, std::string_view>,
-                                           bool> = true>
+    template <typename S,
+              std::enable_if_t<std::is_convertible_v<std::decay_t<S>, std::string_view>, int> = 0>
     void log(level lv, S s)
     {
         log(lv, "%s", std::string_view(s).data());
@@ -325,9 +525,9 @@ class logger
     template <typename T>
     auto pass(T&& value) const noexcept
     {
-        if constexpr (std::is_same<std::decay_t<T>, std::string>::value) {
+        if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
             return std::forward<T>(value).c_str();
-        } else if constexpr (std::is_same<std::decay_t<T>, std::string_view>::value) {
+        } else if constexpr (std::is_same_v<std::decay_t<T>, std::string_view>) {
             return std::forward<T>(value).data();
         } else {
             return std::forward<T>(value);
@@ -337,7 +537,7 @@ class logger
     template <typename... Args>
     std::string format(Args&&... args) const
     {
-        static constexpr int INITSZ = 512;
+        static constexpr int INITSZ = 256;
         thread_local char buf[INITSZ] = {0};
         auto result = std::snprintf(buf, INITSZ, args...);
         if (result < 0) {
@@ -381,19 +581,27 @@ class logger
 
                 switch (req.type) {
                 case req_type::log:
-                    log_msg(req);
+#ifndef LOGGER_SKIP_WRITER_LVCHECK
+                    if (req.level <= level_.load(std::memory_order_relaxed)) {
+#endif
+                        sink_->log(req);
+#ifndef LOGGER_SKIP_WRITER_LVCHECK
+                    }
+#endif
                     break;
 
                 case req_type::flush:
-                    std::fflush(fp_);
+                case req_type::flush_sync:
+                    sink_->flush();
+                    notify_sync(req);
                     break;
 
                 case req_type::reopen:
-                    reopen_();
+                    sink_->reopen();
                     break;
 
                 case req_type::rotate:
-                    rotate_();
+                    sink_->rotate();
                     break;
 
                 case req_type::close:
@@ -411,57 +619,25 @@ class logger
         }
 
     close:
-        std::fflush(fp_);
-        std::fclose(fp_);
+        sink_->close();
+        {
+            std::lock_guard lk(mtx_);
+            std::for_each(msgq_.begin(), msgq_.end(), [this](const auto& m) { notify_sync(m); });
+            msgq_.clear();
+        }
+        policy_->notify();
     }
 
-    void log_msg(const request& req) noexcept
+    static void notify_sync(const request& req)
     {
-        static constexpr const char* const level_s[] = {"quiet", "fatal", "error", "warn",
-                                                        "info",  "debug", "trace"};
-        if (req.level <= level_.load(std::memory_order_relaxed)) {
-            struct tm tm = {};
-            ::localtime_r(&req.timestamp.tv_sec, &tm);
-            ::fprintf(fp_, "%04d-%02d-%02d %02d:%02d:%02d.%06ld %s[%d:%d] [%s] %s\n",
-                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
-                      tm.tm_sec, req.timestamp.tv_nsec / 1000, proc_.c_str(), pid_, req.tid,
-                      level_s[(uint8_t)req.level], req.message.c_str());
+        if (req.type == req_type::flush_sync && req.data) {
+            auto* sync = (flush_sync*)req.data;
+            {
+                std::lock_guard lk(sync->mtx);
+                sync->done = true;
+            }
+            sync->cv.notify_all();
         }
-    }
-
-    void reopen_()
-    {
-        auto newfp = ::fopen(filepath_.c_str(), "a");
-        if (!newfp) {
-            ::fprintf(stderr, "logger: reopen failed: file path = %s (%s)\n", filepath_.c_str(),
-                      ::strerror(errno));
-            return;
-        }
-
-        ::fflush(fp_);
-        ::fclose(fp_);
-        fp_ = newfp;
-    }
-
-    void rotate_()
-    {
-        auto now = ::time(nullptr);
-        struct tm tm = {};
-        ::localtime_r(&now, &tm);
-        char suffix[16] = {0};
-        ::strftime(suffix, 15, "-%Y%m%d", &tm);
-        auto rotate_path = filepath_;
-        rotate_path.concat(suffix);
-
-        std::error_code ec;
-        std::filesystem::rename(filepath_, rotate_path, ec);
-        if (ec) {
-            ::fprintf(stderr, "logger: rotate failed: original path = %s, rotate path = %s (%s)\n",
-                      filepath_.c_str(), rotate_path.c_str(), ec.message().c_str());
-            return;
-        }
-
-        reopen_();
     }
 };
 

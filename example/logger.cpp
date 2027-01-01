@@ -3,8 +3,11 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 using namespace std;
 using namespace std::string_literals;
@@ -34,26 +37,20 @@ void command(const Args&... args)
     printf("$ %s\n", cmd.c_str());
     [[maybe_unused]] int ret = system(cmd.c_str());
 }
+
+char filepath[32] = {0};
+
 }  // namespace
 
-int main()
+void process(logger& logger, bool is_file)
 {
-    srandom(time(nullptr));
-    char name[32] = {0};
-    auto rand = 1 + random() % 10000;
-#if 1
-    sprintf(name, "test-%ld.log", rand);
-#else
-    sprintf(name, "/dev/stdout");
-#endif
-    logger logger("dummy", name);
     logger.set_level("debug");
 
     logger.info("hello from %s", "main thread");
     auto thr = thread([&] {
         logger.trace("this is trace message");
         logger.debug("this is debug message");
-        logger.error("this is %ld times emergency message!", rand);
+        logger.error("this is %ld times emergency message!", 1 + random() % 10000);
     });
     thr.join();
 
@@ -78,32 +75,85 @@ int main()
     char s6[] = {'s', '6', '\0'};
     logger.info("%s", s6);
 
+    // single string ending with conversion specifier
+    logger.info(string_view("100%"));
+
     logger.flush();
 
-    puts("---");
-    command("cat ", name);
+    if (is_file) {
+        puts("---");
+        command("cat ", filepath);
 
-    puts("---");
-    command("mv ", name, " ", name + ".bak"s);
-    puts("# reopen and write");
+        puts("---");
+        command("mv ", filepath, " ", filepath + ".bak"s);
+        puts("# reopen and write");
 
-    logger.info("before reopen");
-    logger.reopen();
-    logger.info("after reopen");
-    logger.flush();
+        logger.info("before reopen");
+        logger.reopen();
+        logger.info("after reopen");
+        logger.flush();
 
-    command("ls -li ", name + "*"s);
-    command("cat ", name);
+        command("ls -li ", filepath + "*"s);
+        command("cat ", filepath);
 
-    puts("---");
-    puts("# rotate and write");
-    logger.rotate();
-    logger.info("after rotate");
-    logger.flush();
+        puts("---");
+        puts("# rotate and write");
 
-    command("ls -li ", name + "*"s);
-    command("cat ", name);
+        logger.rotate();
+        logger.info("after rotate");
+        logger.flush();
 
-    puts("---");
-    command("rm -fv ", name + "*"s);
+        command("ls -li ", filepath + "*"s);
+        command("cat ", filepath);
+
+        puts("---");
+        command("rm -fv ", filepath + "*"s);
+    }
+
+    logger.flush(true);
+    logger.close();
+    logger.flush();  // no-op
+}
+
+int main()
+{
+    srandom(time(nullptr));
+    auto rand = 1 + random() % 10000;
+#if 1
+    sprintf(filepath, "test-%ld.log", rand);
+#else
+    sprintf(filepath, "/dev/stdout");
+#endif
+
+    puts("=== file sink ===");
+    {
+        logger logger("file", filepath);
+        process(logger, true);
+    }
+
+    puts("");
+    puts("=== stream sink (cout) ===");
+    {
+        logger logger("ostream", std::cout);
+        process(logger, false);
+    }
+
+    puts("");
+    puts("=== stream sink (fstream) ===");
+    {
+        logger logger("fstream", ofstream(filepath));
+        process(logger, false);
+        command("cat ", filepath);
+        puts("---");
+        command("rm -fv ", filepath + "*"s);
+    }
+
+    puts("");
+    puts("=== stream sink (sstream) ===");
+    {
+        ostringstream ss;
+        logger logger("sstream", ss);
+        process(logger, false);
+        puts(ss.str().c_str());
+    }
 }
