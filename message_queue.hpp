@@ -12,7 +12,9 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <system_error>
 #include <type_traits>
+#include <utility>
 
 namespace tbd {
 
@@ -89,15 +91,15 @@ class message_queue
         using namespace std::chrono;
 
 #ifdef MESSAGE_QUEUE_MULTIPLE_READERS
-        auto t = steady_clock::now();
+        auto deadline = steady_clock::now() + milliseconds(wait_ms);
         std::unique_lock lk(*reader_mtx_, std::defer_lock);
-        if (!lk.try_lock_for(milliseconds(wait_ms))) {
+        if (!lk.try_lock_until(deadline)) {
             return std::nullopt;
         }
-        auto elapsed = duration_cast<milliseconds>(steady_clock::now() - t).count();
-        if (elapsed > 0) {
-            wait_ms -= elapsed;
-        }
+        auto remaining = deadline - steady_clock::now();
+        wait_ms = remaining < steady_clock::duration::zero()
+                      ? 0
+                      : (int)ceil<milliseconds>(remaining).count();
 #endif
 
         struct pollfd fds = {};
