@@ -55,6 +55,39 @@ class logger
     };
 
   private:
+    enum class req_type : uint8_t
+    {
+        log = 1,
+        flush,
+        flush_sync,
+        reopen,
+        rotate,
+        close,
+    };
+    struct request
+    {
+        req_type type;
+        struct timespec timestamp = {};
+        pid_t tid = 0;
+        logger::level level = level::info;
+        std::string message;
+        void* data = nullptr;
+
+        request() noexcept = default;
+        explicit request(req_type c) noexcept
+            : type(c)
+        {
+        }
+        request(const request&) = delete;
+        request(request&&) noexcept = default;
+    };
+    struct flush_sync
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+    };
+
     /************************************************************************
      * overflow policies
      */
@@ -142,161 +175,20 @@ class logger
       private:
         std::condition_variable cv_;
     };
-    /************************************************************************/
 
-  public:
-    template <typename T>
-    logger(std::string_view name, T&& arg, policy policy = policy::no_limit, size_t max_msgs = 8192)
-        : pid_(getpid())
-        , sink_(make_sink(name, std::forward<T>(arg)))
-        , policy_(make_policy(policy, max_msgs))
-        , writer_(std::thread([this] { writer(); }))
+    static std::unique_ptr<policy_base<request>> make_policy(policy policy, size_t m)
     {
-    }
-
-    ~logger()
-    {
-        close();
-        if (writer_.joinable()) {
-            writer_.join();
+        switch (policy) {
+        case policy::head_drop:
+            return std::make_unique<head_drop_policy<request>>(m);
+        case policy::tail_drop:
+            return std::make_unique<tail_drop_policy<request>>(m);
+        case policy::caller_block:
+            return std::make_unique<caller_block_policy<request>>(m);
+        default:
+            return std::make_unique<no_limit_policy<request>>(m);
         }
     }
-
-    template <typename... Args>
-    void fatal(Args&&... args)
-    {
-        log(level::fatal, std::forward<Args>(args)...);
-    }
-
-    template <typename... Args>
-    void error(Args&&... args)
-    {
-        log(level::error, std::forward<Args>(args)...);
-    }
-
-    template <typename... Args>
-    void warn(Args&&... args)
-    {
-        log(level::warn, std::forward<Args>(args)...);
-    }
-
-    template <typename... Args>
-    void info(Args&&... args)
-    {
-        log(level::info, std::forward<Args>(args)...);
-    }
-
-    template <typename... Args>
-    void debug(Args&&... args)
-    {
-        log(level::debug, std::forward<Args>(args)...);
-    }
-
-    template <typename... Args>
-    void trace(Args&&... args)
-    {
-        log(level::trace, std::forward<Args>(args)...);
-    }
-
-    void flush(bool wait = false)
-    {
-        if (!wait) {
-            ctl(req_type::flush);
-            return;
-        }
-
-        request r(req_type::flush_sync);
-        flush_sync sync;
-        r.data = &sync;
-        {
-            std::lock_guard lk(mtx_);
-            msgq_.emplace_back(std::move(r));
-        }
-        cv_.notify_one();
-
-        std::unique_lock lk(sync.mtx);
-        sync.cv.wait(lk, [&] { return sync.done; });
-    }
-
-    void reopen()
-    {
-        ctl(req_type::reopen);
-    }
-
-    void rotate()
-    {
-        ctl(req_type::rotate);
-    }
-
-    void close()
-    {
-        ctl(req_type::close);
-    }
-
-    void force_close()
-    {
-        ctl(req_type::close, true);
-    }
-
-    void set_level(level lv)
-    {
-        level_.store(lv, std::memory_order_relaxed);
-    }
-
-    void set_level(std::string_view lvs)
-    {
-        set_level(lvs == "fatal"   ? level::fatal
-                  : lvs == "error" ? level::error
-                  : lvs == "warn"  ? level::warn
-                  : lvs == "info"  ? level::info
-                  : lvs == "debug" ? level::debug
-                  : lvs == "trace" ? level::trace
-                                   : level::info);
-    }
-
-  private:
-    enum class req_type : uint8_t
-    {
-        log = 1,
-        flush,
-        flush_sync,
-        reopen,
-        rotate,
-        close,
-    };
-    struct flush_sync
-    {
-        std::mutex mtx;
-        std::condition_variable cv;
-        bool done = false;
-    };
-    struct request
-    {
-        req_type type;
-        struct timespec timestamp = {};
-        pid_t tid = 0;
-        logger::level level = level::info;
-        std::string message;
-        void* data = nullptr;
-
-        request() noexcept = default;
-        explicit request(req_type c) noexcept
-            : type(c)
-        {
-        }
-        request(const request&) = delete;
-        request(request&&) noexcept = default;
-    };
-    class sink;
-
-    pid_t pid_;
-    std::atomic<enum level> level_{level::info};
-    std::unique_ptr<sink> sink_;
-    std::unique_ptr<policy_base<request>> policy_;
-    std::mutex mtx_;
-    std::condition_variable cv_;
-    std::deque<request> msgq_;
-    std::thread writer_;
 
     /************************************************************************
      * sink
@@ -416,8 +308,8 @@ class logger
         {
             decltype(fp_) newfp(std::fopen(filepath_.c_str(), "a"), &std::fclose);
             if (!newfp) {
-                ::fprintf(stderr, "file_sink: reopen failed: file path = %s (%s)\n",
-                          filepath_.c_str(), ::strerror(errno));
+                ::fprintf(stderr, "logger::file_sink: reopen failed: path=%s (%s)\n",
+                          std::filesystem::canonical(filepath_).c_str(), ::strerror(errno));
                 return;
             }
 
@@ -435,12 +327,12 @@ class logger
             auto rotate_path = filepath_;
             rotate_path.concat(suffix);
 
-            std::error_code ec;
-            std::filesystem::rename(filepath_, rotate_path, ec);
-            if (ec) {
-                ::fprintf(stderr,
-                          "file_sink: rotate failed: original path = %s, rotate path = %s (%s)\n",
-                          filepath_.c_str(), rotate_path.c_str(), ec.message().c_str());
+            auto abs_old = std::filesystem::canonical(filepath_);
+            auto abs_new = std::filesystem::weakly_canonical(rotate_path);
+            auto rc = ::renameat2(-1, abs_old.c_str(), -1, abs_new.c_str(), RENAME_NOREPLACE);
+            if (rc < 0) {
+                ::fprintf(stderr, "logger::file_sink: rotate failed: path=%s (%s)\n",
+                          abs_new.c_str(), ::strerror(errno));
                 return;
             }
 
@@ -474,21 +366,133 @@ class logger
             static_assert(always_false_v<T>, "invalid sink argument");
         }
     }
-    /************************************************************************/
 
-    static std::unique_ptr<policy_base<request>> make_policy(policy policy, size_t m)
+    /************************************************************************
+     * logger
+     */
+  public:
+    template <typename T>
+    logger(std::string_view name, T&& arg, policy policy = policy::no_limit, size_t max_msgs = 8192)
+        : pid_(getpid())
+        , sink_(make_sink(name, std::forward<T>(arg)))
+        , policy_(make_policy(policy, max_msgs))
+        , writer_(std::thread([this] { writer(); }))
     {
-        switch (policy) {
-        case policy::head_drop:
-            return std::make_unique<head_drop_policy<request>>(m);
-        case policy::tail_drop:
-            return std::make_unique<tail_drop_policy<request>>(m);
-        case policy::caller_block:
-            return std::make_unique<caller_block_policy<request>>(m);
-        default:
-            return std::make_unique<no_limit_policy<request>>(m);
+    }
+
+    ~logger()
+    {
+        close();
+        if (writer_.joinable()) {
+            writer_.join();
         }
     }
+
+    void set_level(level lv)
+    {
+        level_.store(lv, std::memory_order_relaxed);
+    }
+
+    void set_level(std::string_view lvs)
+    {
+        set_level(lvs == "fatal"   ? level::fatal
+                  : lvs == "error" ? level::error
+                  : lvs == "warn"  ? level::warn
+                  : lvs == "info"  ? level::info
+                  : lvs == "debug" ? level::debug
+                  : lvs == "trace" ? level::trace
+                                   : level::info);
+    }
+
+    template <typename... Args>
+    void fatal(Args&&... args)
+    {
+        log(level::fatal, std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    void error(Args&&... args)
+    {
+        log(level::error, std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    void warn(Args&&... args)
+    {
+        log(level::warn, std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    void info(Args&&... args)
+    {
+        log(level::info, std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    void debug(Args&&... args)
+    {
+        log(level::debug, std::forward<Args>(args)...);
+    }
+
+    template <typename... Args>
+    void trace(Args&&... args)
+    {
+        log(level::trace, std::forward<Args>(args)...);
+    }
+
+    void flush(bool wait = false)
+    {
+        if (!wait) {
+            ctl(req_type::flush);
+            return;
+        }
+
+        request req(req_type::flush_sync);
+        flush_sync sync;
+        req.data = &sync;
+        {
+            std::lock_guard lk(mtx_);
+            if (closed_) {
+                return;
+            }
+            msgq_.emplace_back(std::move(req));
+        }
+        cv_.notify_one();
+
+        std::unique_lock lk(sync.mtx);
+        sync.cv.wait(lk, [&] { return sync.done; });
+    }
+
+    void reopen()
+    {
+        ctl(req_type::reopen);
+    }
+
+    void rotate()
+    {
+        ctl(req_type::rotate);
+    }
+
+    void close()
+    {
+        ctl(req_type::close);
+    }
+
+    void force_close()
+    {
+        ctl(req_type::close, true);
+    }
+
+  private:
+    pid_t pid_;
+    std::atomic<enum level> level_{level::info};
+    std::unique_ptr<sink> sink_;
+    std::unique_ptr<policy_base<request>> policy_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::deque<request> msgq_;
+    std::thread writer_;
+    bool closed_ = false;
 
     template <typename... Args, std::enable_if_t<(sizeof...(Args) > 0), int> = 0>
     void log(level lv, std::string_view fmt, Args&&... args)
@@ -507,7 +511,7 @@ class logger
             }
 
             std::unique_lock lk(mtx_);
-            if (policy_->can_append(msgq_, lk)) {
+            if (!closed_ && policy_->can_append(msgq_, lk)) {
                 msgq_.emplace_back(std::move(req));
                 lk.unlock();
                 cv_.notify_one();
@@ -556,12 +560,17 @@ class logger
     void ctl(req_type type, bool force = false)
     {
         std::lock_guard lk(mtx_);
-        if (force) {
-            msgq_.emplace_front(request(type));
-        } else {
-            msgq_.emplace_back(request(type));
+        if (!closed_) {
+            if (type == req_type::close) {
+                closed_ = true;
+            }
+            if (force) {
+                msgq_.emplace_front(request(type));
+            } else {
+                msgq_.emplace_back(request(type));
+            }
+            cv_.notify_one();
         }
-        cv_.notify_one();
     }
 
     /************************************************************************
@@ -622,6 +631,7 @@ class logger
         sink_->close();
         {
             std::lock_guard lk(mtx_);
+            closed_ = true;
             std::for_each(msgq_.begin(), msgq_.end(), [this](const auto& m) { notify_sync(m); });
             msgq_.clear();
         }
@@ -636,7 +646,7 @@ class logger
                 std::lock_guard lk(sync->mtx);
                 sync->done = true;
             }
-            sync->cv.notify_all();
+            sync->cv.notify_one();
         }
     }
 };
